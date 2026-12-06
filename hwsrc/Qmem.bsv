@@ -16,7 +16,8 @@ package Qmem;
 import RegIf::*;
 
 typedef struct {
-  Bit#(0) none;
+  Bool quad;
+  Bool writeProtect;
 } QmemCfg;
 
 interface QmemPins;
@@ -52,10 +53,13 @@ module mkQmem#(QmemCfg cfg)(QmemIfc#(aw, dw, flashBits, ramBits, div, mhz))
   Reg#(Bit#(2))   rst   <- mkReg(2);      // PSRAM 的复位：先 0x66 再 0x99
   Reg#(Bit#(2))   csR   <- mkReg(2'b11);
   Reg#(Bit#(1))   sckR  <- mkReg(0);
-  Reg#(Bit#(1))   moR   <- mkReg(0);
+  Reg#(Bit#(4))   ioOutR <- mkReg(4'b1100);
+  Reg#(Bit#(4))   ioOeR  <- mkReg(4'b1101);
   Reg#(Bit#(64))  tx    <- mkReg(0);
-  Reg#(UInt#(7))  nout  <- mkReg(0);
+  Reg#(UInt#(7))  ncmd  <- mkReg(0);
+  Reg#(UInt#(7))  ndat  <- mkReg(0);
   Reg#(UInt#(7))  nin   <- mkReg(0);
+  Reg#(Bool)      qMode <- mkReg(False);
   Reg#(Bit#(32))  rxR   <- mkReg(0);
   Reg#(UInt#(8))  ph    <- mkReg(0);
   Reg#(Bool)      reply <- mkReg(False);  // 这一笔完了要答（复位命令不答）
@@ -88,10 +92,13 @@ module mkQmem#(QmemCfg cfg)(QmemIfc#(aw, dw, flashBits, ramBits, div, mhz))
     Bit#(2) nrst = rst;
     Bit#(2) ncs = csR;
     Bit#(1) nsck = sckR;
-    Bit#(1) nmo = moR;
+    Bit#(4) nioOut = ioOutR;
+    Bit#(4) nioOe  = ioOeR;
     Bit#(64) ntx = tx;
-    UInt#(7) no = nout;
+    UInt#(7) nc = ncmd;
+    UInt#(7) nd = ndat;
     UInt#(7) ni = nin;
+    Bool nq = qMode;
     Bit#(32) nrx = rxR;
     UInt#(8) nph = ph;
     Bool nrep = reply;
@@ -105,7 +112,7 @@ module mkQmem#(QmemCfg cfg)(QmemIfc#(aw, dw, flashBits, ramBits, div, mhz))
         else if (rst != 0) begin
           ncs = 2'b01;
           ntx = {(rst == 2) ? 8'h66 : 8'h99, 56'h0};
-          no = 8; ni = 0; nrep = False;
+          nc = 8; nd = 0; ni = 0; nq = False; nrep = False;
           nrst = rst - 1;
           go = True;
         end else ns = Idle;
@@ -119,7 +126,7 @@ module mkQmem#(QmemCfg cfg)(QmemIfc#(aw, dw, flashBits, ramBits, div, mhz))
                            : fromInteger(2 ** valueOf(flashBits));
         Bit#(24) a = zeroExtend(off);
         match {.f, .l} = span(q.wstrb);
-        if (zeroExtend(off) >= cap || (q.write && !ram) || (q.write && q.wstrb == 0)) begin
+        if (zeroExtend(off) >= cap || (q.write && (!ram || cfg.writeProtect)) || (q.write && q.wstrb == 0)) begin
           nans = True;
           nrsp = RegRsp { rdata: 0, err: True };
         end else if (q.write) begin
@@ -127,13 +134,13 @@ module mkQmem#(QmemCfg cfg)(QmemIfc#(aw, dw, flashBits, ramBits, div, mhz))
           Bit#(5) by = zeroExtend(pack(f)) << 3;
           Bit#(32) w = q.wdata >> by;
           UInt#(7) n = unpack(zeroExtend(pack(l - f))) + 1;
-          ntx = {8'h02, a[23:2], pack(f), w[7:0], w[15:8], w[23:16], w[31:24]};
-          no = 32 + 8 * n; ni = 0;
+          ntx = {cfg.quad ? 8'h32 : 8'h02, a[23:2], pack(f), w[7:0], w[15:8], w[23:16], w[31:24]};
+          nc = 32; nd = 8 * n; ni = 0; nq = cfg.quad;
           ncs = 2'b01;
           nrep = True; go = True;
         end else begin
-          ntx = {8'h03, a[23:2], 2'b00, 32'h0};
-          no = 32; ni = 32;
+          ntx = {cfg.quad ? 8'h6B : 8'h03, a[23:2], 2'b00, 32'h0};
+          nc = cfg.quad ? 40 : 32; nd = 0; ni = 32; nq = cfg.quad;
           ncs = ram ? 2'b01 : 2'b10;
           nrep = True; go = True;
         end
@@ -144,17 +151,32 @@ module mkQmem#(QmemCfg cfg)(QmemIfc#(aw, dw, flashBits, ramBits, div, mhz))
           nph = ph + 1;
         end else if (ph == fromInteger(2 * half - 1)) begin
           // 高电平的最后一拍：出的那一位片子已在上升沿采走，收的那一位这时采
-          if (no != 0) begin
+          if (nc != 0) begin
             ntx = tx << 1;
-            no = no - 1;
+            nc = nc - 1;
+          end else if (nd != 0) begin
+            ntx = tx << (qMode ? 4 : 1);
+            nd = nd - (qMode ? 4 : 1);
           end else begin
-            nrx = {rxR[30:0], ioIn[1]};
-            ni = ni - 1;
+            nrx = qMode ? {rxR[27:0], ioIn} : {rxR[30:0], ioIn[1]};
+            ni = ni - (qMode ? 4 : 1);
           end
           nsck = 0;
           nph = 0;
-          nmo = (no != 0) ? ntx[63] : 0;
-          if (no == 0 && ni == 0) ns = Gap;
+          if (nc != 0) begin
+            nioOe  = 4'b1101;
+            nioOut = {2'b11, 1'b0, ntx[63]};
+          end else if (nd != 0) begin
+            nioOe  = qMode ? 4'b1111 : 4'b1101;
+            nioOut = qMode ? ntx[63:60] : {2'b11, 1'b0, ntx[63]};
+          end else if (ni != 0) begin
+            nioOe  = qMode ? 4'b0000 : 4'b1101;
+            nioOut = qMode ? 4'b0000 : 4'b1100;
+          end else begin
+            ns     = Gap;
+            nioOe  = 4'b1101;
+            nioOut = 4'b1100;
+          end
         end else nph = ph + 1;
       end
       Gap: begin
@@ -175,13 +197,16 @@ module mkQmem#(QmemCfg cfg)(QmemIfc#(aw, dw, flashBits, ramBits, div, mhz))
 
     if (go) begin
       nsck = 0;
-      nmo = ntx[63];
+      nioOe  = 4'b1101;
+      nioOut = {2'b11, 1'b0, ntx[63]};
       nph = 0;
       ns = Shift;
     end
 
-    st <= ns; t <= nt; rst <= nrst; csR <= ncs; sckR <= nsck; moR <= nmo; tx <= ntx;
-    nout <= no; nin <= ni; rxR <= nrx; ph <= nph; reply <= nrep; ans <= nans; rspR <= nrsp;
+    st <= ns; t <= nt; rst <= nrst; csR <= ncs; sckR <= nsck;
+    ioOutR <= nioOut; ioOeR <= nioOe; tx <= ntx;
+    ncmd <= nc; ndat <= nd; nin <= ni; qMode <= nq;
+    rxR <= nrx; ph <= nph; reply <= nrep; ans <= nans; rspR <= nrsp;
   endrule
 
   interface RegTarget mem;
@@ -199,8 +224,8 @@ module mkQmem#(QmemCfg cfg)(QmemIfc#(aw, dw, flashBits, ramBits, div, mhz))
   interface QmemPins pins;
     method Bit#(1) sck = sckR;
     method Bit#(2) cs_n = csR;
-    method Bit#(4) io_o = {2'b11, 1'b0, moR};
-    method Bit#(4) io_oe = 4'b1101;
+    method Bit#(4) io_o = ioOutR;
+    method Bit#(4) io_oe = ioOeR;
     method Action io_in(Bit#(4) v);
       ioIn <= v;
     endmethod

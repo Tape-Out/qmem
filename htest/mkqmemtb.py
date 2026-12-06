@@ -20,6 +20,8 @@ div = int(k.get("div", 2))
 mhz = int(k.get("mhz", 50))
 FB = int(k.get("flashBits", 24))
 RB = int(k.get("ramBits", 23))
+quad = bool(k.get("quad", False))
+wp = bool(k.get("writeProtect", False))
 
 RAM = 1 << 24
 BOOT = 200 * mhz
@@ -60,21 +62,21 @@ rd((1 << FB) - 4, fword((1 << FB) - 4))
 if FB < 24:
     rd(1 << FB, err=True)
 wr(0x10, 0x1234, err=True)
-wr(RAM + 0x10, 0x11223344)
-rd(RAM + 0x10, ramword(RAM + 0x10))
-wr(RAM + 0x10, 0x0000AA00, 0b0010)
-rd(RAM + 0x10, ramword(RAM + 0x10))
-wr(RAM + 0x10, 0xBEEF0000, 0b1100)
-rd(RAM + 0x10, ramword(RAM + 0x10))
-wr(RAM + 0x10, 0x000000CD, 0b0001)
-rd(RAM + 0x10, ramword(RAM + 0x10))
+wr(RAM + 0x10, 0x11223344, err=wp)
+rd(RAM + 0x10, None if wp else ramword(RAM + 0x10))
+wr(RAM + 0x10, 0x0000AA00, 0b0010, err=wp)
+rd(RAM + 0x10, None if wp else ramword(RAM + 0x10))
+wr(RAM + 0x10, 0xBEEF0000, 0b1100, err=wp)
+rd(RAM + 0x10, None if wp else ramword(RAM + 0x10))
+wr(RAM + 0x10, 0x000000CD, 0b0001, err=wp)
+rd(RAM + 0x10, None if wp else ramword(RAM + 0x10))
 if RB < 24:
     rd(RAM + (1 << RB), err=True)
 TOP = RAM + (1 << RB) - 16
 for j in range(4):
-    wr(TOP + 4 * j, 0xA0B0C0D0 + j)
+    wr(TOP + 4 * j, 0xA0B0C0D0 + j, err=wp)
 for j in range(4):
-    rd(TOP + 4 * j, ramword(TOP + 4 * j))
+    rd(TOP + 4 * j, None if wp else ramword(TOP + 4 * j))
 rd(0x200, fword(0x200))
 N = len(ops)
 ERRS = sum(1 for o in ops if o[5])
@@ -92,7 +94,7 @@ import RegFile::*;
 import RegIf::*;
 import Qmem::*;
 
-// 由 htest/mkqmemtb.py 生成，勿手改。div={div} mhz={mhz} flashBits={FB} ramBits={RB}
+// 由 htest/mkqmemtb.py 生成，勿手改。div={div} mhz={mhz} flashBits={FB} ramBits={RB} quad={quad} writeProtect={wp}
 
 typedef struct {{
   Bool w; Bit#(25) a; Bit#(32) d; Bit#(4) s; Bit#(32) want; Bool chk; Bool err;
@@ -109,7 +111,10 @@ function Bit#(8) fpat(Bit#(10) a) = truncate(a * 7 + 3);
 
 (* synthesize *)
 module mkQmem{label}Tb(Empty);
-  QmemIfc#(25, 32, {FB}, {RB}, {div}, {mhz}) dut <- mkQmem(QmemCfg {{ }});
+  QmemIfc#(25, 32, {FB}, {RB}, {div}, {mhz}) dut <- mkQmem(QmemCfg {{
+    quad: {str(quad).title()},
+    writeProtect: {str(wp).title()}
+  }});
   RegFile#(Bit#(10), Bit#(8)) ram <- mkRegFileFull;
 
   Reg#(Bit#(32)) cyc  <- mkReg(0);
@@ -119,15 +124,17 @@ module mkQmem{label}Tb(Empty);
 
   // 片子一侧的模型状态
   Reg#(Bit#(1))  sckp  <- mkReg(0);
-  Reg#(Bit#(1))  mop   <- mkReg(0);
+  Reg#(Bit#(4))  mop4  <- mkReg(0);
   Reg#(Bit#(2))  csp   <- mkReg(2'b11);
-  Reg#(Bit#(8))  nb    <- mkReg(0);     // 本次片选里收了几位
+  Reg#(Bit#(8))  nb    <- mkReg(0);     // 本次片选里收了几拍时钟
   Reg#(Bit#(8))  sh    <- mkReg(0);
   Reg#(Bit#(8))  cmd   <- mkReg(0);
   Reg#(Bit#(24)) adr   <- mkReg(0);
   Reg#(Bit#(8))  obyte <- mkReg(0);
   Reg#(Bit#(3))  obit  <- mkReg(7);
   Reg#(Bit#(1))  miso  <- mkReg(0);
+  Reg#(Bit#(4))  qmiso <- mkReg(0);
+  Reg#(Bool)     qDataPhase <- mkReg(False);
   Reg#(Bit#(2))  rstSeen <- mkReg(0);
   Reg#(Bit#(8))  hiRun <- mkReg(255);   // 片选放开之后高了几拍
   Reg#(Bit#(16)) selects <- mkReg(0);   // 片选落下的次数
@@ -151,10 +158,18 @@ module mkQmem{label}Tb(Empty);
     Bool nbad = bad;
     Bool fl = cs[0] == 0;
     Bool ps = cs[1] == 0;
+    Bool nqdp = (!fl && !ps) ? False
+              : (sck == 0 && sckp == 1 && cmd == 8'h32 && nb == 32) ? True
+              : (sck == 0 && sckp == 1 && cmd == 8'h6B && nb == 40) ? True
+              : (sck == 0 && sckp == 1 && cmd == 8'h6B && nb == 48) ? False
+              : qDataPhase;
+    Bool inQuadData = nqdp;
     if (fl && ps) begin $display("FAIL both chip selects low at cycle %0d", cyc); nbad = True; end
-    if ((fl || ps) && (o[3:2] != 2'b11 || oe[3:2] != 2'b11)) begin $display("FAIL IO2 or IO3 not driven high while selected at cycle %0d", cyc); nbad = True; end
-    if ((fl || ps) && (oe[0] != 1 || oe[1] != 0)) begin $display("FAIL IO0 must drive and IO1 must listen at cycle %0d", cyc); nbad = True; end
-    if (sck == 1 && sckp == 1 && mo != mop && (fl || ps)) begin $display("FAIL MOSI changed while SCK was high at cycle %0d", cyc); nbad = True; end
+    if ((fl || ps) && !inQuadData && (o[3:2] != 2'b11 || oe[3:2] != 2'b11)) begin $display("FAIL IO2 or IO3 not driven high while selected at cycle %0d", cyc); nbad = True; end
+    if ((fl || ps) && !inQuadData && (oe[0] != 1 || oe[1] != 0)) begin $display("FAIL IO0 must drive and IO1 must listen at cycle %0d", cyc); nbad = True; end
+    if ((fl || ps) && inQuadData && cmd == 8'h32 && sck == 1 && oe != 4'b1111) begin $display("FAIL quad write must drive all 4 IO lines at cycle %0d", cyc); nbad = True; end
+    if ((fl || ps) && inQuadData && cmd == 8'h6B && oe != 4'b0000) begin $display("FAIL quad read must release all 4 IO lines at cycle %0d", cyc); nbad = True; end
+    if (sck == 1 && sckp == 1 && (fl || ps) && ((inQuadData && cmd == 8'h32 && o != mop4) || (!inQuadData && mo != mop4[0]))) begin $display("FAIL MOSI changed while SCK was high at cycle %0d", cyc); nbad = True; end
     if (cs != 2'b11 && csp == 2'b11) begin
       selects <= selects + 1;
       if (hiRun < {GAP}) begin $display("FAIL chip select high for less than {GAP} cycles at cycle %0d", cyc); nbad = True; end
@@ -170,8 +185,10 @@ module mkQmem{label}Tb(Empty);
     Bit#(8) nob = obyte;
     Bit#(3) nobit = obit;
     Bit#(1) nmiso = miso;
+    Bit#(4) nqmiso = qmiso;
     if (!fl && !ps) begin
       nnb = 0;
+      ncmd = 0;
       nobit = 7;
     end else if (sck == 1 && sckp == 0) begin
       Bit#(8) b = {{sh[6:0], mo}};
@@ -183,27 +200,48 @@ module mkQmem{label}Tb(Empty);
         if (ps && rstSeen == 1 && b != 8'h99) begin $display("FAIL PSRAM reset enable not followed by reset at cycle %0d", cyc); nbad = True; end
         if (ps && b == 8'h66 && rstSeen == 0) rstSeen <= 1;
         if (ps && b == 8'h99 && rstSeen == 1) rstSeen <= 2;
-        if (fl && b != 8'h03) begin $display("FAIL the flash only takes 0x03 here at cycle %0d", cyc); nbad = True; end
+        if (fl && b != 8'h03 && b != 8'h6B) begin $display("FAIL unexpected flash cmd %02h at cycle %0d", b, cyc); nbad = True; end
       end else if (nb >= 8 && nb < 32) begin
         nadr = {{adr[22:0], mo}};
       end else if (nb >= 32 && cmd == 8'h02 && nb[2:0] == 7) begin
         ram.upd(truncate(adr), b);
         nadr = adr + 1;
+      end else if (nb >= 32 && cmd == 8'h32) begin
+        Bit#(8) qb = {{sh[3:0], o}};
+        nsh = qb;
+        if (nb[0] == 1) begin
+          ram.upd(truncate(adr), qb);
+          nadr = adr + 1;
+        end
       end
-    end else if (sck == 0 && sckp == 1 && nb >= 32 && cmd == 8'h03) begin
+    end else if (sck == 0 && sckp == 1 && ((nb >= 32 && cmd == 8'h03) || (nb >= 40 && cmd == 8'h6B))) begin
       // 下降沿换位；每一字节的第一位在它前一个字节最后一位的下降沿后放出
       Bit#(8) cur = (nobit == 7) ? (fl ? fpat(truncate(adr)) : ram.sub(truncate(adr))) : obyte;
-      nmiso = cur[nobit];
       nob = cur;
-      if (nobit == 0) begin
-        nadr = adr + 1;
-        nobit = 7;
-      end else nobit = obit - 1;
+      if (cmd == 8'h6B) begin
+        if (nb != 48) begin
+          if (nobit == 7) begin
+            nqmiso = cur[7:4];
+            nobit = 3;
+          end else begin
+            nqmiso = cur[3:0];
+            nadr = adr + 1;
+            nobit = 7;
+          end
+        end
+      end else begin
+        nmiso = cur[nobit];
+        if (nobit == 0) begin
+          nadr = adr + 1;
+          nobit = 7;
+        end else nobit = obit - 1;
+      end
     end
-    nb <= nnb; sh <= nsh; cmd <= ncmd; adr <= nadr; obyte <= nob; obit <= nobit; miso <= nmiso;
-    sckp <= sck; mop <= mo; csp <= cs;
+    nb <= nnb; sh <= nsh; cmd <= ncmd; adr <= nadr; obyte <= nob; obit <= nobit; miso <= nmiso; qmiso <= nqmiso;
+    qDataPhase <= nqdp;
+    sckp <= sck; mop4 <= o; csp <= cs;
     bad <= nbad;
-    dut.pins.io_in({{2'b11, nmiso, 1'b0}});
+    dut.pins.io_in((cmd == 8'h6B && nqdp) ? nqmiso : {{2'b11, nmiso, 1'b0}});
   endrule
 
   let cur = op(i);

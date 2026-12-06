@@ -1,6 +1,6 @@
 name: qmem
 version: 0.1.0
-spec: '0.1'
+spec: '0.3'
 kind: ip
 lang: bsv
 identity:
@@ -41,6 +41,13 @@ params:
     type: int
     default: 50
     range: [1, 200]
+features:
+  quad:
+    type: bool
+    default: false
+  writeProtect:
+    type: bool
+    default: false
 test:
   extra:
   - { div: 1 }
